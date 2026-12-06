@@ -1,0 +1,11 @@
+Cities in norway + info
+https://en.wikipedia.org/wiki/List_of_towns_and_cities_in_Norway
+
+Kommunefakta
+https://www.ssb.no/kommunefakta
+
+Grensedata
+https://kartverket.no/api-og-data/grensedata
+
+Wordle color pallete
+https://www.color-hex.com/color-palette/1012607

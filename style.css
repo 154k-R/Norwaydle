@@ -1,0 +1,14 @@
+
+:root {
+  --background-color: #E3E3E1;
+}
+
+* {
+  outline: solid red 1px;
+}
+
+body {
+    background-color: var(--background-color);
+
+    outline: solid blue 1px;
+}
