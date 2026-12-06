@@ -1,11 +1,11 @@
 
 import requests
 import geopandas as gpd
+import xml.etree.ElementTree as ET
 
 from io import BytesIO
-from xml.etree import ElementTree as ET
 from pathlib import Path
-from shapely.geometry import Polygon, MultiPolygon
+from html import escape
 
 
 # --------------------------------------------------
@@ -23,15 +23,47 @@ SVG_WIDTH = 1200
 SVG_HEIGHT = 1400
 PADDING = 30
 
-# Projected coordinate system, suitable for Norway.
-TARGET_CRS = "EPSG:25833"
+# Suitable projection for displaying all of Norway.
+TARGET_CRS = "EPSG:3035"
 
 
 # --------------------------------------------------
-# 1. Find the municipality layer
+# Helpers
 # --------------------------------------------------
 
-def find_municipality_layer():
+def local_name(tag):
+    """Remove XML namespace from a tag."""
+    return tag.split("}")[-1]
+
+
+def find_column(gdf, candidates):
+    """Find a column without depending on capitalization."""
+
+    columns = {
+        col.lower().replace("_", ""): col
+        for col in gdf.columns
+    }
+
+    for candidate in candidates:
+        key = candidate.lower().replace("_", "")
+
+        if key in columns:
+            return columns[key]
+
+    return None
+
+
+def normalize_code(value, length):
+    """Normalize administrative codes to strings."""
+
+    return str(value).split(".")[0].zfill(length)
+
+
+# --------------------------------------------------
+# 1. Find WFS layers
+# --------------------------------------------------
+
+def get_layers():
     print("Fetching WFS capabilities...")
 
     response = requests.get(
@@ -47,50 +79,52 @@ def find_municipality_layer():
 
     root = ET.fromstring(response.content)
 
-    # Ignore XML namespaces when finding feature types.
-    feature_types = [
-        element
-        for element in root.iter()
-        if element.tag.endswith("FeatureType")
-    ]
+    layers = {}
 
-    for feature in feature_types:
-        name = next(
-            (
-                child.text
-                for child in feature
-                if child.tag.endswith("Name")
-            ),
-            ""
-        )
+    for feature in root.iter():
+        if local_name(feature.tag) != "FeatureType":
+            continue
 
-        title = next(
-            (
-                child.text
-                for child in feature
-                if child.tag.endswith("Title")
-            ),
-            ""
-        )
+        properties = {
+            local_name(child.tag): child.text
+            for child in feature
+        }
+
+        name = properties.get("Name", "")
+        title = properties.get("Title", "")
 
         description = f"{name} {title}".lower()
 
         if "kommune" in description:
-            print(f"Found municipality layer: {name}")
-            return name
+            layers["municipalities"] = name
 
-    raise RuntimeError(
-        "Could not find the municipality layer. "
-        "Inspect the WFS GetCapabilities response."
-    )
+        elif "fylke" in description:
+            layers["counties"] = name
+
+    if "municipalities" not in layers:
+        raise RuntimeError(
+            "Municipality layer not found. "
+            "Inspect the WFS capabilities."
+        )
+
+    if "counties" not in layers:
+        raise RuntimeError(
+            "County layer not found. "
+            "Inspect the WFS capabilities."
+        )
+
+    print("Municipality layer:", layers["municipalities"])
+    print("County layer:", layers["counties"])
+
+    return layers
 
 
 # --------------------------------------------------
-# 2. Download municipality boundaries
+# 2. Download a WFS layer
 # --------------------------------------------------
 
-def download_municipalities(layer_name):
-    print("Downloading municipality boundaries...")
+def download_layer(layer_name):
+    print(f"Downloading {layer_name}...")
 
     response = requests.get(
         WFS_URL,
@@ -107,106 +141,200 @@ def download_municipalities(layer_name):
 
     response.raise_for_status()
 
-    if response.content.lstrip().startswith(b"<"):
-        # WFS normally returns GML/XML.
-        gdf = gpd.read_file(
-            BytesIO(response.content)
-        )
-    else:
+    if b"ExceptionReport" in response.content[:2000]:
         raise RuntimeError(
-            "Unexpected response from WFS."
+            response.text[:2000]
         )
+
+    gdf = gpd.read_file(
+        BytesIO(response.content)
+    )
 
     if gdf.empty:
         raise RuntimeError(
-            "No municipality features were downloaded."
+            f"No features returned for {layer_name}"
         )
 
     if gdf.crs is None:
         raise RuntimeError(
-            "Downloaded data has no coordinate reference system."
+            f"No CRS found for {layer_name}"
         )
 
-    gdf = gdf.to_crs(TARGET_CRS)
-
-    print(f"Downloaded {len(gdf)} features.")
-
-    return gdf
+    return gdf.to_crs(TARGET_CRS)
 
 
 # --------------------------------------------------
-# 3. Find the municipality code column
+# 3. Prepare municipality and county data
 # --------------------------------------------------
 
-def find_code_column(gdf):
-    candidates = [
-        "kommunenummer",
-        "kommunenr",
-        "kommunekode",
-        "komnr",
-        "kommunenummeret"
-    ]
+def prepare_data(municipalities, counties):
 
-    normalized_columns = {
-        "".join(c.lower() for c in col if c.isalnum()): col
-        for col in gdf.columns
-    }
-
-    for candidate in candidates:
-        if candidate in normalized_columns:
-            return normalized_columns[candidate]
-
-    # Fallback: look for a column containing
-    # four-digit municipality codes.
-    for column in gdf.columns:
-        values = gdf[column].dropna().astype(str)
-
-        if (
-            len(values) > 0
-            and values.str.fullmatch(r"\d{4}").mean() > 0.8
-        ):
-            return column
-
-    raise RuntimeError(
-        "Could not identify the municipality code column. "
-        f"Available columns: {list(gdf.columns)}"
+    # Find municipality fields.
+    municipality_code_col = find_column(
+        municipalities,
+        ["kommunenummer", "kommunenr"]
     )
 
+    municipality_name_col = find_column(
+        municipalities,
+        ["kommunenavn", "navn"]
+    )
+
+    municipality_county_col = find_column(
+        municipalities,
+        ["fylkesnummer", "fylkesnr"]
+    )
+
+    # Find county fields.
+    county_code_col = find_column(
+        counties,
+        ["fylkesnummer", "fylkesnr"]
+    )
+
+    county_name_col = find_column(
+        counties,
+        ["fylkesnavn", "navn"]
+    )
+
+    if not municipality_code_col:
+        raise RuntimeError(
+            "Municipality code column not found. "
+            f"Available: {list(municipalities.columns)}"
+        )
+
+    if not county_code_col:
+        raise RuntimeError(
+            "County code column not found. "
+            f"Available: {list(counties.columns)}"
+        )
+
+    if not county_name_col:
+        raise RuntimeError(
+            "County name column not found."
+        )
+
+    # Standardize municipality information.
+    municipalities["municipality_code"] = (
+        municipalities[municipality_code_col]
+        .apply(lambda x: normalize_code(x, 4))
+    )
+
+    municipalities["municipality_name"] = (
+        municipalities[municipality_name_col].astype(str)
+        if municipality_name_col
+        else municipalities["municipality_code"]
+    )
+
+    # Standardize county information.
+    counties["county_code"] = (
+        counties[county_code_col]
+        .apply(lambda x: normalize_code(x, 2))
+    )
+
+    counties["county_name"] = (
+        counties[county_name_col].astype(str)
+    )
+
+    # Map county codes to county names.
+    county_names = dict(
+        zip(
+            counties["county_code"],
+            counties["county_name"]
+        )
+    )
+
+    # --------------------------------------------------
+    # Municipality -> county relationship
+    # --------------------------------------------------
+
+    if municipality_county_col:
+
+        print("Using official municipality county codes.")
+
+        municipalities["county_code"] = (
+            municipalities[municipality_county_col]
+            .apply(lambda x: normalize_code(x, 2))
+        )
+
+    else:
+
+        print(
+            "No county code found in municipality data. "
+            "Using spatial matching."
+        )
+
+        # Find which county contains each municipality.
+        points = municipalities.copy()
+
+        points["geometry"] = (
+            points.geometry.representative_point()
+        )
+
+        matched = gpd.sjoin(
+            points,
+            counties[["county_code", "geometry"]],
+            how="left",
+            predicate="within"
+        )
+
+        municipalities["county_code"] = (
+            matched["county_code"].values
+        )
+
+    municipalities["county_name"] = (
+        municipalities["county_code"].map(county_names)
+    )
+
+    if municipalities["county_code"].isna().any():
+        raise RuntimeError(
+            "Some municipalities could not be assigned "
+            "to a county."
+        )
+
+    print(
+        f"Prepared {len(municipalities)} municipalities "
+        f"and {len(counties)} counties."
+    )
+
+    return municipalities, counties
+
 
 # --------------------------------------------------
-# 4. Convert geographic polygons to SVG paths
+# 4. Convert polygons to SVG paths
 # --------------------------------------------------
 
 def polygon_to_svg(geometry, transform):
+
     if geometry is None or geometry.is_empty:
         return ""
 
-    polygons = []
-
-    if isinstance(geometry, Polygon):
+    if geometry.geom_type == "Polygon":
         polygons = [geometry]
 
-    elif isinstance(geometry, MultiPolygon):
+    elif geometry.geom_type == "MultiPolygon":
         polygons = list(geometry.geoms)
 
+    elif hasattr(geometry, "geoms"):
+        polygons = [
+            part
+            for part in geometry.geoms
+            if part.geom_type == "Polygon"
+        ]
+
     else:
-        if hasattr(geometry, "geoms"):
-            for part in geometry.geoms:
-                if isinstance(part, Polygon):
-                    polygons.append(part)
-                elif isinstance(part, MultiPolygon):
-                    polygons.extend(part.geoms)
+        return ""
 
     paths = []
 
     for polygon in polygons:
-        # Include exterior and interior rings.
+
         rings = [
             polygon.exterior,
             *polygon.interiors
         ]
 
         for ring in rings:
+
             points = [
                 transform(x, y)
                 for x, y in ring.coords
@@ -236,33 +364,30 @@ def polygon_to_svg(geometry, transform):
 # 5. Generate SVG
 # --------------------------------------------------
 
-def generate_svg(gdf):
-    print("Preparing SVG...")
+def generate_svg(municipalities, counties):
 
-    code_column = find_code_column(gdf)
+    print("Generating SVG...")
 
-    # Standardize municipality codes.
-    gdf["municipality_code"] = (
-        gdf[code_column]
-        .astype(str)
-        .str.replace(r"\.0$", "", regex=True)
-        .str.zfill(4)
+    # Use both datasets when calculating bounds.
+    min_x = min(
+        municipalities.total_bounds[0],
+        counties.total_bounds[0]
     )
 
-    # County codes are the first two digits
-    # of municipality codes.
-    gdf["county_code"] = (
-        gdf["municipality_code"].str[:2]
+    min_y = min(
+        municipalities.total_bounds[1],
+        counties.total_bounds[1]
     )
 
-    # Merge municipalities into county polygons.
-    counties = gdf.dissolve(
-        by="county_code",
-        as_index=False
+    max_x = max(
+        municipalities.total_bounds[2],
+        counties.total_bounds[2]
     )
 
-    # Calculate bounds from all geometries.
-    min_x, min_y, max_x, max_y = gdf.total_bounds
+    max_y = max(
+        municipalities.total_bounds[3],
+        counties.total_bounds[3]
+    )
 
     map_width = SVG_WIDTH - 2 * PADDING
     map_height = SVG_HEIGHT - 2 * PADDING
@@ -278,18 +403,13 @@ def generate_svg(gdf):
     rendered_width = geographic_width * scale
     rendered_height = geographic_height * scale
 
-    offset_x = (
-        SVG_WIDTH - rendered_width
-    ) / 2
-
-    offset_y = (
-        SVG_HEIGHT - rendered_height
-    ) / 2
+    offset_x = (SVG_WIDTH - rendered_width) / 2
+    offset_y = (SVG_HEIGHT - rendered_height) / 2
 
     def transform(x, y):
+
         svg_x = offset_x + (x - min_x) * scale
 
-        # SVG's Y-axis points downwards.
         svg_y = (
             SVG_HEIGHT
             - offset_y
@@ -298,48 +418,82 @@ def generate_svg(gdf):
 
         return svg_x, svg_y
 
-    svg_parts = []
+    svg = []
 
-    svg_parts.append(
+    svg.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" '
         f'viewBox="0 0 {SVG_WIDTH} {SVG_HEIGHT}">'
     )
 
-    svg_parts.append("""
+    svg.append("""
     <style>
         .municipality {
             fill: #e8edf2;
-            stroke: #ffffff;
+            stroke: white;
             stroke-width: 0.8;
             stroke-linejoin: round;
+        }
+
+        .municipality:hover {
+            fill: orange;
+            cursor: pointer;
         }
 
         .county {
             fill: none;
             stroke: #303840;
-            stroke-width: 2.0;
+            stroke-width: 2;
             stroke-linejoin: round;
             pointer-events: none;
-        }
-
-        .municipality:hover {
-            fill: #8ab4e8;
-            cursor: pointer;
         }
     </style>
     """)
 
-    # ----------------------------------------------
-    # Municipality paths
-    # ----------------------------------------------
+    # --------------------------------------------------
+    # Counties (draw first, underneath municipalities)
+    # --------------------------------------------------
 
-    svg_parts.append('<g id="municipalities">')
+    svg.append('<g id="counties">')
 
-    for _, row in gdf.iterrows():
+    for _, row in counties.iterrows():
+
+        code = row["county_code"]
+        name = escape(str(row["county_name"]), quote=True)
+
+        path = polygon_to_svg(
+            row.geometry,
+            transform
+        )
+
+        svg.append(
+            f'<path id="fylke-{code}" '
+            f'class="county" '
+            f'data-code="{code}" '
+            f'data-name="{name}" '
+            f'd="{path}" '
+            f'title="{name} ({code})"/>'
+        )
+
+    svg.append('</g>')
+
+    # --------------------------------------------------
+    # Municipalities
+    # --------------------------------------------------
+
+    svg.append('<g id="municipalities">')
+
+    for _, row in municipalities.iterrows():
+
         code = row["municipality_code"]
+        name = escape(
+            str(row["municipality_name"]),
+            quote=True
+        )
 
-        name = str(
-            row.get("kommunenavn", code)
+        county_code = row["county_code"]
+        county_name = escape(
+            str(row["county_name"]),
+            quote=True
         )
 
         path = polygon_to_svg(
@@ -347,56 +501,31 @@ def generate_svg(gdf):
             transform
         )
 
-        svg_parts.append(
-            f'<path '
-            f'id="kommune-{code}" '
+        svg.append(
+            f'<path id="kommune-{code}" '
             f'class="municipality" '
             f'data-code="{code}" '
             f'data-name="{name}" '
-            f'd=" {path} " '
+            f'data-county-code="{county_code}" '
+            f'data-county-name="{county_name}" '
+            f'd="{path}" '
             f'fill-rule="evenodd" '
-            f'title="{name} ({code})" '
-            f'/>'
+            f'title="{name} ({code}) - {county_name}"/>'
         )
 
-    svg_parts.append('</g>')
-
-    # ----------------------------------------------
-    # County paths
-    # ----------------------------------------------
-
-    svg_parts.append('<g id="counties">')
-
-    for _, row in counties.iterrows():
-        code = str(row["county_code"])
-
-        path = polygon_to_svg(
-            row.geometry,
-            transform
-        )
-
-        svg_parts.append(
-            f'<path '
-            f'id="fylke-{code}" '
-            f'class="county" '
-            f'data-code="{code}" '
-            f'd=" {path} " '
-            f'fill-rule="evenodd" '
-            f'title="County {code}" '
-            f'/>'
-        )
-
-    svg_parts.append('</g>')
-    svg_parts.append('</svg>')
+    svg.append('</g>')
+    svg.append('</svg>')
 
     Path(OUTPUT_FILE).write_text(
-        "\n".join(svg_parts),
+        "\n".join(svg),
         encoding="utf-8"
     )
 
-    print(f"SVG generated: {OUTPUT_FILE}")
-    print(f"Municipalities: {len(gdf)}")
-    print(f"Counties: {len(counties)}")
+    print("--------------------------------")
+    print("SVG generated:", OUTPUT_FILE)
+    print("Municipalities:", len(municipalities))
+    print("Counties:", len(counties))
+    print("--------------------------------")
 
 
 # --------------------------------------------------
@@ -404,13 +533,26 @@ def generate_svg(gdf):
 # --------------------------------------------------
 
 def main():
-    layer = find_municipality_layer()
 
-    municipalities = download_municipalities(
-        layer
+    layers = get_layers()
+
+    municipalities = download_layer(
+        layers["municipalities"]
     )
 
-    generate_svg(municipalities)
+    counties = download_layer(
+        layers["counties"]
+    )
+
+    municipalities, counties = prepare_data(
+        municipalities,
+        counties
+    )
+
+    generate_svg(
+        municipalities,
+        counties
+    )
 
 
 if __name__ == "__main__":
