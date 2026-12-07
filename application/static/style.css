@@ -1,0 +1,41 @@
+
+:root {
+  --background-color: #E3E3E1;
+
+
+
+  --map-default-color: #ffffff;
+  --map-hover-color: #cddfdf;
+  --map-outline-color: #000000;
+  --map-correct-color: #6ca965;
+  --map-close-color: #c8b653;
+  --map-wrong-color: #787c7f;
+}
+
+*:not(svg *){
+  outline: solid red 1px;
+}
+
+body {
+    background-color: var(--background-color);
+
+    outline: solid blue 1px;
+}
+
+
+#map-container {
+  width: 600px;
+  height: 600px;
+}
+
+.county {
+  fill: var(--map-default-color);
+  stroke: var(--map-outline-color);
+  stroke-width: 2px;
+  transition: fill  0.3s ease;
+}
+
+.county-hover {
+  fill: var(--map-hover-color);
+  transition: fill  0.3s ease;
+}
