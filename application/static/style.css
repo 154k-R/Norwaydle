@@ -1,8 +1,10 @@
 
 :root {
   --background-color: #E3E3E1;
+  --header-color: #dbdbc0;
+  --footer-color: #dbdbc0;
 
-
+  --secondary-color: #f2eabd;
 
   --map-default-color: #ffffff;
   --map-hover-color: #cddfdf;
@@ -17,25 +19,153 @@
 }
 
 body {
-    background-color: var(--background-color);
+  background-color: var(--background-color);
+  margin-top: 55px;
+  margin-bottom: 0px;
 
-    outline: solid blue 1px;
+  outline: solid blue 1px;
 }
 
 
-#map-container {
-  width: 600px;
-  height: 600px;
+
+/* #region header */
+
+header {
+  background-color: var(--header-color);
+  position: fixed;
+  left: 0px;
+  top: 0px;  
+
+  height: 50px;
+  width: 100%;
+
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+
+  outline: solid 1px #000000;
+  border-radius: 3px;
 }
 
-.county {
-  fill: var(--map-default-color);
-  stroke: var(--map-outline-color);
-  stroke-width: 2px;
-  transition: fill  0.3s ease;
+#header-menu {
+  margin: 10px;
+  height: inherit;
+  aspect-ratio: 1;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.county-hover {
-  fill: var(--map-hover-color);
-  transition: fill  0.3s ease;
+#header-logo {
+  font-size: 40px;
+  height: inherit;
+
+  display: flex;
+  align-items: center;
 }
+
+#header-profile {
+  margin: 10px;
+  height: inherit;
+  aspect-ratio: 1;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+
+/* #endregion */
+
+
+/* #region main*/
+
+main {
+  min-height: 100vh;
+
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* justify-content: center; */
+
+  padding: 10px;
+}
+
+main > p {
+  max-width: 60vw;
+}
+
+/* #endregion */
+
+
+/* #region footer */
+
+footer {
+  background-color: var(--footer-color);
+
+  padding: 0.75rem;
+  text-align: center;
+
+  outline: solid 1px #000000;
+  border-radius: 3px;
+}
+
+/* #endregion */
+
+
+
+
+/* #region game-page*/
+
+#images {
+  background-color: var(--secondary-color);
+  
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 10px;
+
+  min-width: 50vw;
+  min-height: 50vh;
+  padding: 10px;
+
+  outline: solid #000000 1px;
+  border-radius: 3px;
+}
+
+.municipality-picture {
+  background-color: #ffffff;
+
+  border-radius: 3px;
+}
+
+
+
+  /* #region map */
+
+  #map-container {
+    width: 600px;
+    height: 600px;
+
+    margin: 10px;
+  }
+
+  .county {
+    fill: var(--map-default-color);
+    stroke: var(--map-outline-color);
+    stroke-width: 2px;
+    transition: fill  0.3s ease;
+  }
+
+  .county-hover {
+    fill: var(--map-hover-color);
+    transition: fill  0.3s ease;
+  }
+
+  /* #endregion */
+
+/* #endregion */
+
+
+

@@ -1,1 +1,4 @@
 [] Name on counties (either inMap, onHover or both)
+[] generateDailyImages in server.py needs to send a request to street view static api and request the images
+    Also needs to find 4 coordinates within
+[] js for the 4 images to request their respective daily image
