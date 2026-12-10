@@ -1,2 +1,4 @@
 .env
 dailyImages/
+__pycache__/
+BackupData/

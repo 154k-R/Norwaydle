@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 
 from io import BytesIO
 from pathlib import Path
+from shapely.affinity import affine_transform
 
 
 # --------------------------------------------------
@@ -27,6 +28,11 @@ PADDING = 30
 
 # Suitable projection for displaying all of Norway.
 TARGET_CRS = "EPSG:3035"
+
+# Decimals kept for SVG coordinates and for the raw EPSG:3035 coordinates
+# (EPSG:3035 is in meters, so 2 decimals = centimeters).
+SVG_DECIMALS = 2
+COORDINATE_DECIMALS = 2
 
 
 # --------------------------------------------------
@@ -57,6 +63,36 @@ def find_column(gdf, candidates):
 def normalize_code(value, length):
     """Normalize administrative codes to strings."""
     return str(value).split(".")[0].zfill(length)
+
+
+def clean_name(value):
+    """
+    Keep only the first part of a multilingual name.
+
+    "Trøndelag - Trööndelage" -> "Trøndelag"
+
+    The separator is a hyphen surrounded by spaces, so names that merely
+    contain a hyphen (e.g. "Nord-Aurdal") are left untouched.
+    """
+    name = str(value)
+
+    if " - " in name:
+        name = name.split(" - ", 1)[0]
+
+    return name.strip()
+
+
+def iter_polygons(geometry):
+    """Yield every Polygon in a Polygon / MultiPolygon / collection."""
+    if geometry is None or geometry.is_empty:
+        return
+
+    if geometry.geom_type == "Polygon":
+        yield geometry
+
+    elif hasattr(geometry, "geoms"):
+        for part in geometry.geoms:
+            yield from iter_polygons(part)
 
 
 # --------------------------------------------------
@@ -210,7 +246,7 @@ def prepare_data(municipalities, counties):
     )
 
     municipalities["municipality_name"] = (
-        municipalities[municipality_name_col].astype(str)
+        municipalities[municipality_name_col].apply(clean_name)
         if municipality_name_col
         else municipalities["municipality_code"]
     )
@@ -221,9 +257,9 @@ def prepare_data(municipalities, counties):
         .apply(lambda x: normalize_code(x, 2))
     )
 
-    counties["county_name"] = counties[county_name_col].astype(str)
+    counties["county_name"] = counties[county_name_col].apply(clean_name)
 
-    # Map county codes to county names.
+    # Map county codes to (cleaned) county names.
     county_names = dict(
         zip(
             counties["county_code"],
@@ -277,135 +313,76 @@ def prepare_data(municipalities, counties):
 
 
 # --------------------------------------------------
-# 4. Create one shared coordinate transform
+# 4. Geometry -> SVG path / raw coordinates
 # --------------------------------------------------
 
-def create_transform(municipalities, counties):
+def fit_matrix(bounds):
     """
-    Create a coordinate transform shared by both datasets.
+    Build an affine matrix that scales and centers `bounds` so they fill
+    the SVG viewport (minus padding) while keeping the aspect ratio.
 
-    This is important: a municipality path and its county path must use
-    exactly the same scale and offsets to line up when drawn together.
+    SVG's y-axis points down, so y is flipped.
+    Returned in shapely's [a, b, d, e, xoff, yoff] order:
+        svg_x =  a * x + xoff
+        svg_y =  e * y + yoff
     """
-
-    min_x = min(
-        municipalities.total_bounds[0],
-        counties.total_bounds[0]
-    )
-    min_y = min(
-        municipalities.total_bounds[1],
-        counties.total_bounds[1]
-    )
-    max_x = max(
-        municipalities.total_bounds[2],
-        counties.total_bounds[2]
-    )
-    max_y = max(
-        municipalities.total_bounds[3],
-        counties.total_bounds[3]
-    )
-
-    map_width = SVG_WIDTH - 2 * PADDING
-    map_height = SVG_HEIGHT - 2 * PADDING
-
-    geographic_width = max_x - min_x
-    geographic_height = max_y - min_y
+    min_x, min_y, max_x, max_y = bounds
 
     scale = min(
-        map_width / geographic_width,
-        map_height / geographic_height
+        (SVG_WIDTH - 2 * PADDING) / (max_x - min_x),
+        (SVG_HEIGHT - 2 * PADDING) / (max_y - min_y)
     )
 
-    rendered_width = geographic_width * scale
-    rendered_height = geographic_height * scale
+    offset_x = (SVG_WIDTH - (max_x - min_x) * scale) / 2
+    offset_y = (SVG_HEIGHT - (max_y - min_y) * scale) / 2
 
-    offset_x = (SVG_WIDTH - rendered_width) / 2
-    offset_y = (SVG_HEIGHT - rendered_height) / 2
-
-    def transform(x, y):
-        svg_x = offset_x + (x - min_x) * scale
-
-        # SVG's y-axis points down, so invert the projected y coordinate.
-        svg_y = (
-            SVG_HEIGHT
-            - offset_y
-            - (y - min_y) * scale
-        )
-
-        return svg_x, svg_y
-
-    return transform
+    return [
+        scale, 0,
+        0, -scale,
+        offset_x - min_x * scale,
+        SVG_HEIGHT - offset_y + min_y * scale
+    ]
 
 
-# --------------------------------------------------
-# 5. Convert polygons to SVG path data
-# --------------------------------------------------
+def to_svg_path(geometry, matrix):
+    """Convert a (Multi)Polygon into an SVG path string using `matrix`."""
+    parts = []
 
-def polygon_to_svg_path(geometry, transform):
-    """Convert a Polygon or MultiPolygon into an SVG path string."""
-
-    if geometry is None or geometry.is_empty:
-        return ""
-
-    if geometry.geom_type == "Polygon":
-        polygons = [geometry]
-
-    elif geometry.geom_type == "MultiPolygon":
-        polygons = list(geometry.geoms)
-
-    elif hasattr(geometry, "geoms"):
-        polygons = [
-            part
-            for part in geometry.geoms
-            if part.geom_type == "Polygon"
-        ]
-
-    else:
-        return ""
-
-    paths = []
-
-    for polygon in polygons:
-        # Include exterior and interior rings (holes).
-        rings = [
-            polygon.exterior,
-            *polygon.interiors
-        ]
-
-        for ring in rings:
+    for polygon in iter_polygons(affine_transform(geometry, matrix)):
+        for ring in (polygon.exterior, *polygon.interiors):
             points = [
-                transform(x, y)
+                f"{x:.{SVG_DECIMALS}f} {y:.{SVG_DECIMALS}f}"
                 for x, y in ring.coords
             ]
+            parts.append("M " + " L ".join(points) + " Z")
 
-            if not points:
-                continue
+    return " ".join(parts)
 
-            path = (
-                f"M {points[0][0]:.2f} "
-                f"{points[0][1]:.2f} "
-            )
 
-            path += " ".join(
-                f"L {x:.2f} {y:.2f}"
-                for x, y in points[1:]
-            )
-
-            path += " Z"
-            paths.append(path)
-
-    return " ".join(paths)
+def to_coordinates(geometry):
+    """
+    Return the original EPSG:3035 coordinates as nested lists:
+    [polygon][ring][point] = [x, y]
+    The first ring of each polygon is the exterior, the rest are holes.
+    """
+    return [
+        [
+            [
+                [round(x, COORDINATE_DECIMALS), round(y, COORDINATE_DECIMALS)]
+                for x, y in ring.coords
+            ]
+            for ring in (polygon.exterior, *polygon.interiors)
+        ]
+        for polygon in iter_polygons(geometry)
+    ]
 
 
 # --------------------------------------------------
-# 6. Export the two JSON files
+# 5. Export the two JSON files
 # --------------------------------------------------
 
 def export_json(municipalities, counties):
     print("Converting geometries to SVG paths...")
-
-    # Both files use the same transform, so their paths align perfectly.
-    transform = create_transform(municipalities, counties)
 
     metadata = {
         "crs": TARGET_CRS,
@@ -414,53 +391,51 @@ def export_json(municipalities, counties):
         "height": SVG_HEIGHT
     }
 
-    county_features = []
+    # All counties share one transform so they fit together.
+    county_matrix = fit_matrix(counties.total_bounds)
 
-    for _, row in counties.iterrows():
-        code = row["county_code"]
-        name = str(row["county_name"])
+    county_features = [
+        {
+            "code": row["county_code"],
+            "name": row["county_name"],
+            "path": to_svg_path(row.geometry, county_matrix),
+            "coordinates": to_coordinates(row.geometry)
+        }
+        for _, row in counties.iterrows()
+    ]
 
-        county_features.append({
-            "id": f"fylke-{code}",
-            "code": code,
-            "name": name,
-            "path": polygon_to_svg_path(row.geometry, transform)
-        })
-
+    # Each county's municipalities share one transform that is fitted to
+    # that county alone, so they fill the whole viewport.
     municipality_features = []
 
-    for _, row in municipalities.iterrows():
-        code = row["municipality_code"]
-        name = str(row["municipality_name"])
-        county_code = row["county_code"]
-        county_name = str(row["county_name"])
+    for county_code, group in municipalities.groupby("county_code"):
+        matrix = fit_matrix(group.total_bounds)
 
-        municipality_features.append({
-            "id": f"kommune-{code}",
-            "code": code,
-            "name": name,
-            "county_code": county_code,
-            "county_name": county_name,
-            "path": polygon_to_svg_path(row.geometry, transform)
-        })
-
-    counties_data = {
-        **metadata,
-        "counties": county_features
-    }
-
-    municipalities_data = {
-        **metadata,
-        "municipalities": municipality_features
-    }
+        for _, row in group.iterrows():
+            municipality_features.append({
+                "code": row["municipality_code"],
+                "name": row["municipality_name"],
+                "county_code": county_code,
+                "county_name": row["county_name"],
+                "path": to_svg_path(row.geometry, matrix),
+                "coordinates": to_coordinates(row.geometry)
+            })
 
     Path(COUNTIES_OUTPUT_FILE).write_text(
-        json.dumps(counties_data, ensure_ascii=False, indent=2),
+        json.dumps(
+            {**metadata, "counties": county_features},
+            ensure_ascii=False,
+            indent=2
+        ),
         encoding="utf-8"
     )
 
     Path(MUNICIPALITIES_OUTPUT_FILE).write_text(
-        json.dumps(municipalities_data, ensure_ascii=False, indent=2),
+        json.dumps(
+            {**metadata, "municipalities": municipality_features},
+            ensure_ascii=False,
+            indent=2
+        ),
         encoding="utf-8"
     )
 
