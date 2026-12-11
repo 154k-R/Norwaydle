@@ -2,10 +2,13 @@ import os
 import requests
 import random
 
-from flask import abort
 from dotenv import load_dotenv
 from shapely.geometry import Point, Polygon
 from pyproj import Transformer
+from pathlib import Path
+from app import app
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 load_dotenv()
@@ -66,34 +69,59 @@ def getPointInPolygons(polygons, min_area=3_000_000, maxAttempts=1000):
     point = polygon.representative_point()
     return point.x, point.y
 
-def checkIfCoordinateHasImage(lon, lat):
+def checkIfCoordinateHasImage(lat, lon):
     url = "https://maps.googleapis.com/maps/api/streetview/metadata"
-    params = getStreetViewParams(lon, lat)
-    print(f"Sending a street view request for metadata for location '{lon} {lat}'.")
+    params = getStreetViewParams(lat, lon)
+    print(f"Sending a street view request for metadata for location '{lat} {lon}'.")
 
     try:
         response = requests.get(url, params=params, timeout=20)
         if response.status_code != 200:
-            return False, [502, response.status_code]
+            print(f"Error: Bad response from street view API. Code {response.status_code}")
+            return False, [502, "An error occured when getting the image-coordinates"]
 
         data = response.json()
         if data["status"] == "OK":
-            print(f"Location '{lon} {lat}' has a valid street view image\n")
+            print(f"Location '{lat} {lon}' has a valid street view image\n")
             return True, 0
         elif data["status"] == "ZERO_RESULTS":
-            print(f"Location '{lon} {lat}' does not have a valid street view image\n")
+            print(f"Location '{lat} {lon}' does not have a valid street view image\n")
             return False, 0
         else:
             err = data["error_message"] if data["error_message"] != None else ""
             print(f"Something went wrong when requesting street view data. Status: {data['status']}, {err} \n")
             return False, [502, "An error occured when getting the image-coordinates"]
     except requests.RequestException as e:
-        return False, [502, e]
+        print(f"Error: {e}")
+        return False, [502, "An error occured when getting the image-coordinates"]
+
+def generateStreetViewImageAt(lon, lat, num):
+    url = "https://maps.googleapis.com/maps/api/streetview"
+    params = getStreetViewParams(lon, lat)
+    print(f"Sending a street view request for an image at location '{lon} {lat}'.")
+
+    try:
+        response = requests.get(url, params=params, timeout=20)
+        if response.status_code != 200:
+            print(f"Error: Bad response from street view API. Code {response.status_code}")
+            return [502, "An error occured when getting the street view image"]
+
+        currDate = datetime.now(ZoneInfo("Europe/Stockholm")).date()
+        path = Path(app.root_path) / "dailyImages" / f"{currDate}_{num}.jpeg"
+        with open(path, "wb") as file:
+            file.write(response.content)
+
+        print(f"Generated image {num} for {currDate}\n")
+        return 0
+        
+    except requests.RequestException as e:
+        print(f"Error: {e}")
+        return [502, "An error occured when getting the street view image"]
 
 def getStreetViewParams(lat, lon):
     params = {
         "location": f"{lat},{lon}",
-        "size": "600x400",
+        "size": "640x460",
         "heading": 0,
         "pitch": 0,
         "radius": 1500,
